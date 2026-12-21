@@ -647,7 +647,8 @@ return __f;};
     var CW = 180, GAP = 40, RH = 372, LEFT = 96, VIEW_W = 1920 - LEFT * 2, EP_H = 92;
     var STEP = CW + GAP, VISIBLE = Math.floor((VIEW_W + GAP) / STEP);
     var CACHE_KEY = 'rafa_lite_v2', NAV_KEY = 'rafa_lite_nav', CACHE_TTL = 6 * 3600e3;
-    var LIST_KEY = 'rafa_lite_list', RECENT_KEY = 'rafa_lite_recent', PERS_KEY = 'rafa_lite_pers';
+    var LIST_KEY = 'rafa_lite_list', PERS_KEY = 'rafa_lite_pers';
+    try { localStorage.removeItem('rafa_lite_recent'); } catch (e) {} // old "Abertos recentemente" list
     var GENRES = { 28: 'Ação', 12: 'Aventura', 16: 'Animação', 35: 'Comédia', 80: 'Crime', 99: 'Documentário',
       18: 'Drama', 10751: 'Família', 14: 'Fantasia', 36: 'História', 27: 'Terror', 10402: 'Música', 9648: 'Mistério',
       10749: 'Romance', 878: 'Ficção científica', 53: 'Suspense', 10752: 'Guerra', 37: 'Faroeste', 10759: 'Ação e aventura',
@@ -744,7 +745,7 @@ return __f;};
       '#lt-bg img.on{opacity:.6}',
       '#lt-shade{position:absolute;left:0;top:0;width:1920px;height:1080px;background:linear-gradient(90deg,#0b0f17 28%,rgba(11,15,23,.75) 48%,rgba(11,15,23,0) 75%),linear-gradient(0deg,#0b0f17 34%,rgba(11,15,23,0) 62%),linear-gradient(180deg,rgba(11,15,23,.7) 0,rgba(11,15,23,0) 140px)}',
       '#lt-top{position:absolute;left:96px;right:96px;top:36px;height:64px;display:flex;align-items:center;gap:12px}',
-      '#lt-brand{display:flex;align-items:center;margin-right:auto;color:#7cecd6;font-size:34px;font-weight:700;white-space:nowrap}',
+      '#lt-brand{display:flex;align-items:center;margin-right:auto;cursor:pointer;color:#7cecd6;font-size:34px;font-weight:700;white-space:nowrap}',
       '#lt-brand img{display:block;object-fit:contain;height:94px;width:94px}',
       '#lt-brand img+img{height:100px;width:302px;margin-left:10px;object-position:left center}',
       '.bt{font-size:25px;line-height:34px;border-radius:32px;padding:12px 26px;color:#c9d1e0}',
@@ -949,7 +950,7 @@ return __f;};
     }
     var SEEN = {};
 
-    // Minha lista and Abertos recentemente live only in this TV (the site keeps no list).
+    // Minha lista lives only in this TV (the site keeps no list).
     function keepItem(it) {
       return { kind: it.kind, tmdb: it.tmdb, title: it.title, year: it.year, rating: it.rating, genres: it.genres,
         overview: String(it.overview || '').slice(0, 300), poster: it.poster, backdrop: it.backdrop, at: Date.now() };
@@ -974,12 +975,6 @@ return __f;};
       writeJSON(LIST_KEY, l.slice(-200));
       return !had;
     }
-    function pushRecent(it) {
-      var l = (readJSON(RECENT_KEY) || []).filter(function (x) { return itemKey(x) !== itemKey(it); });
-      l.unshift(keepItem(it));
-      writeJSON(RECENT_KEY, l.slice(0, 20));
-    }
-    function recentItems() { return readJSON(RECENT_KEY) || []; }
 
     // --- personal rows: Porque você assistiu, Mais de (pessoa), Novos episódios ---------------------------
     function histList() {
@@ -1454,7 +1449,7 @@ return __f;};
         var full = fromTmdb(d, it.kind) || it;
         var seasons = it.kind === 'tv' ? (d.seasons || []).filter(function (s) { return s.season_number > 0 && s.episode_count > 0; })
           .map(function (s) { return { n: s.season_number, count: s.episode_count, eps: null }; }) : [];
-        if (!fromHistory) { pushPage({ lite: 'panel', it: slim(full) }); pushRecent(full); }
+        if (!fromHistory) pushPage({ lite: 'panel', it: slim(full) });
         P = newPage('title', full);
         P.seasons = seasons;
         var bits = [];
@@ -1865,15 +1860,10 @@ return __f;};
       setBackdrop('');
       history.pushState({ lite: 'search', q: '' }, '');
       q.value = '';
-      showRecent();
+      render([], null, true);
       heroTitle.textContent = heroMeta.textContent = heroDesc.textContent = '';
       msg.textContent = 'Digite o nome de um filme, série ou pessoa';
       focusSearchBox();
-    }
-    // Before typing, the search shows the titles you opened lately.
-    function showRecent() {
-      var rec = recentItems();
-      render(rec.length ? [{ id: 's-recent', title: 'Abertos recentemente', items: rec }] : [], null, true);
     }
     function exitSearch() {
       mode = 'home';
@@ -1887,7 +1877,7 @@ return __f;};
       lastQuery = text;
       if (history.state && history.state.lite === 'search') history.replaceState({ lite: 'search', q: text }, '');
       if (text.length < 2) {
-        showRecent();
+        render([], null, true);
         heroTitle.textContent = heroMeta.textContent = '';
         msg.textContent = 'Digite o nome de um filme, série ou pessoa';
         return;
@@ -1942,6 +1932,8 @@ return __f;};
     Array.prototype.forEach.call(topBtns, function (b, i) {
       b.addEventListener('click', function () { if (!isBusy()) topAction(i); });
     });
+    // The logo goes back to Início, like the tab.
+    $('lt-brand').addEventListener('click', function () { if (!isBusy()) topAction(tabIndex('home')); });
 
     window.addEventListener('keydown', function (e) {
       var k = e.keyCode;
