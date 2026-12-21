@@ -133,6 +133,59 @@ return __f;};
     });
   }
 
+  // CSS `inset` (Chrome 87) is dropped by old engines, and the site's TV player box is
+  // `position: fixed; inset: 0`: without it the video plays at 0x0. Read the site's CSS text and
+  // add the same rules spelled with top/right/bottom/left, keeping their @media wrappers.
+  var insetCss = null, seenCss = {};
+  function expandInset(v) {
+    var imp = /!important/.test(v) ? ' !important' : '';
+    var p = v.replace(/!important/, '').trim().split(/\s+(?![^(]*\))/);
+    var t = p[0], r = p[1] || t, b = p[2] || t, l = p[3] || r;
+    return 'top:' + t + imp + ';right:' + r + imp + ';bottom:' + b + imp + ';left:' + l + imp;
+  }
+  function insetRules(css) {
+    var out = '', i = 0, n = css.length, stack = [];
+    while (i < n) {
+      var open = css.indexOf('{', i), close = css.indexOf('}', i);
+      if (close < 0) break;
+      if (open < 0 || close < open) { if (stack.length) { stack.pop(); } i = close + 1; continue; }
+      var prelude = css.slice(i, open);
+      prelude = prelude.slice(prelude.lastIndexOf(';') + 1).replace(/\/\*[\s\S]*?\*\//g, '').trim();   // drop `@layer a,b;` / `@import ...;` / comments before it
+      if (prelude.charAt(0) === '@') { stack.push(prelude); i = open + 1; continue; }
+      var body = css.slice(open + 1, close), m = body.match(/(?:^|;)\s*inset\s*:\s*([^;]+)/);
+      if (m && !/:(is|where|has)\(/.test(prelude)) {
+        var rule = prelude + '{' + expandInset(m[1]) + '}';
+        for (var k = stack.length - 1; k >= 0; k--) {
+          if (/^@media|^@supports/.test(stack[k])) rule = stack[k] + '{' + rule + '}';
+          else if (!/^@layer/.test(stack[k])) { rule = ''; break; }
+        }
+        out += rule + '\n';
+      }
+      i = close + 1;
+    }
+    return out;
+  }
+  function addCss(text) {
+    var rules = insetRules(text);
+    if (!rules) return;
+    if (!insetCss || !insetCss.isConnected) { insetCss = document.createElement('style'); insetCss.id = 'viv-inset'; (document.head || document.documentElement).appendChild(insetCss); }
+    insetCss.textContent += rules;
+    if (insetCss.parentNode && insetCss.nextSibling) insetCss.parentNode.appendChild(insetCss);
+  }
+  function scanCss(node) {
+    if (!node || node.nodeType !== 1) return;
+    var list = node.matches && node.matches('link[rel~="stylesheet"],style') ? [node] : (node.querySelectorAll ? node.querySelectorAll('link[rel~="stylesheet"],style') : []);
+    [].forEach.call(list, function (el) {
+      if (el.id === 'viv-inset' || !el.isConnected) return;
+      if (el.tagName === 'STYLE') { if (!seenCss['s' + el.textContent.length + el.textContent.slice(0, 40)]) { seenCss['s' + el.textContent.length + el.textContent.slice(0, 40)] = 1; addCss(el.textContent); } return; }
+      var href = el.href;
+      if (!href || seenCss[href]) return;
+      seenCss[href] = 1;
+      fetch(href, { credentials: 'same-origin' }).then(function (r) { return r.text(); }).then(addCss, function () {});
+    });
+  }
+  window.__vivInsetRules = insetRules;
+
   // --- the rewriter -------------------------------------------------------------------------------
   var NEEDS = /\?\.|\?\?|\|\|=|&&=|static\s*\{/;
   var acorn = null;
@@ -326,8 +379,14 @@ return __f;};
   });
   // Scripts in the page's own HTML run as the parser meets them: catch those that were not yet run.
   new MutationObserver(function (records) {
-    records.forEach(function (r) { [].forEach.call(r.addedNodes, fixTree); });
+    records.forEach(function (r) { [].forEach.call(r.addedNodes, function (n) { fixTree(n); scanCss(n); }); });
   }).observe(document.documentElement || document, { childList: true, subtree: true });
+  // The site adds stylesheets while it boots (and may swap nodes we don't see): re-check every 2 s for a minute.
+  var scans = 0, scanTimer = setInterval(function () {
+    scanCss(document.documentElement);
+    if (++scans >= 30) clearInterval(scanTimer);
+  }, 2000);
+  document.addEventListener('DOMContentLoaded', function () { scanCss(document.documentElement); });
 })();
 // TV tweaks for Vivarium on webOS. Loaded by the webOS app manager into every page of this app.
 (function () {
