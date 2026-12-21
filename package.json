@@ -1,9 +1,9 @@
 {
   "name": "vivarium-tv",
-  "version": "0.10.5",
-  "description": "Vivarium: telas leves para TV",
+  "version": "0.10.7",
+  "description": "TV Dos Guri: telas leves para TV",
   "packageType": "mods",
-  "appName": "Vivarium",
+  "appName": "TV Dos Guri",
   "websiteURL": "https://vivarium.st/",
   "main": "userScript.js",
   "keys": [

@@ -1,5 +1,7 @@
-# vivarium-tv
+# TV Dos Guri
 
-Módulo do [TizenBrew](https://github.com/reisxd/TizenBrew) para TVs Samsung.
+Módulo para TVs Samsung com [TizenBrew](https://github.com/reisxd/TizenBrew/blob/main/docs/README.md).
 
-No TizenBrew: **Add module** → `gh/rafaeliribarrem/vivarium-tv`.
+No gerenciador de módulos, escolha **Add GitHub Module** e digite `rafaeliribarrem/vivarium-tv`. A interface inclui o prefixo automaticamente.
+
+Se a versão do TizenBrew tiver apenas um campo para o identificador completo, use `gh/rafaeliribarrem/vivarium-tv`. Volte ao menu e abra **TV Dos Guri**.
