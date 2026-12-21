@@ -647,7 +647,7 @@ return __f;};
     var CW = 180, GAP = 40, RH = 372, LEFT = 96, VIEW_W = 1920 - LEFT * 2, EP_H = 92;
     var STEP = CW + GAP, VISIBLE = Math.floor((VIEW_W + GAP) / STEP);
     var CACHE_KEY = 'rafa_lite_v2', NAV_KEY = 'rafa_lite_nav', CACHE_TTL = 6 * 3600e3;
-    var LIST_KEY = 'rafa_lite_list', PERS_KEY = 'rafa_lite_pers';
+    var LIST_KEY = 'rafa_lite_list', PERS_KEY = 'rafa_lite_pers', NEXT_KEY = 'rafa_lite_next';
     try { localStorage.removeItem('rafa_lite_recent'); } catch (e) {} // old "Abertos recentemente" list
     var GENRES = { 28: 'Ação', 12: 'Aventura', 16: 'Animação', 35: 'Comédia', 80: 'Crime', 99: 'Documentário',
       18: 'Drama', 10751: 'Família', 14: 'Fantasia', 36: 'História', 27: 'Terror', 10402: 'Música', 9648: 'Mistério',
@@ -879,16 +879,68 @@ return __f;};
     function progressOf(kind, tmdb) {
       return (readJSON('vivarium_progress') || {})[kind + '-' + tmdb] || null;
     }
-    // Last episode opened for a series: the site keeps it in "vivarium_watched" as {"tv-ID": {"S-E": time}}.
+    // "vivarium_watched" marks the episodes you finished, as {"tv-ID": {"S-E": time}}. "vivarium_progress" keeps
+    // only the last episode played, with the point where it stopped.
     function watchedOf(tmdb) { return (readJSON('vivarium_watched') || {})['tv-' + tmdb] || {}; }
-    function lastEpisode(tmdb) {
-      var p = progressOf('tv', tmdb);
-      if (p && p.season) return { season: p.season, episode: p.episode };
-      var w = watchedOf(tmdb), best = null, bestAt = 0;
-      for (var k in w) if (w[k] > bestAt) { bestAt = w[k]; best = k; }
-      var m = best && /^(\d+)-(\d+)$/.exec(best);
-      return m ? { season: +m[1], episode: +m[2] } : null;
+    // The last episode you were on, how much of it you saw and whether it is over (only the credits left).
+    function resumePoint(tmdb) {
+      var p = progressOf('tv', tmdb), w = watchedOf(tmdb), best = null;
+      for (var k in w) {
+        var m = /^(\d+)-(\d+)$/.exec(k), x = m && { season: +m[1], episode: +m[2], at: w[k], ratio: 1, done: true };
+        if (x && (!best || x.at > best.at || (x.at === best.at && later(x, best)))) best = x;
+      }
+      if (!p || !p.season || (best && best.at > p.at && (best.season !== p.season || best.episode !== p.episode))) return best;
+      var ratio = p.duration ? p.time / p.duration : 0;
+      return { season: p.season, episode: p.episode, ratio: ratio,
+        done: ratio > 0.95 || (ratio > 0.85 && !!w[p.season + '-' + p.episode]) };
     }
+    function later(a, b) { return a.season > b.season || (a.season === b.season && a.episode > b.episode); }
+
+    // The episode after a finished one: {season, episode}, or null when nothing else is out yet. Episode numbers
+    // come from TMDB's lists, because some series keep counting across seasons.
+    function nextEpisode(tmdb, at, details) {
+      var now = new Date(), today = new Date(now.getTime() - now.getTimezoneOffset() * 60e3).toISOString().slice(0, 10);
+      function episodes(n) { return tmc('/tv/' + tmdb + '/season/' + n).then(function (j) { return j.episodes || []; }); }
+      return (details ? Promise.resolve(details) : tmc('/tv/' + tmdb, 'append_to_response=credits')).then(function (d) {
+        var last = d.last_episode_to_air;
+        function pick(n, e) {
+          var ep = { season: n, episode: e.episode_number };
+          var out = e.air_date ? e.air_date <= today
+            : !!last && !later(ep, { season: last.season_number, episode: last.episode_number });
+          return out ? ep : null;
+        }
+        return episodes(at.season).then(function (list) {
+          var next = list.filter(function (e) { return e.episode_number > at.episode; })[0];
+          if (next) return pick(at.season, next);
+          var s = (d.seasons || []).filter(function (x) { return x.season_number > at.season && x.episode_count > 0; })[0];
+          return s ? episodes(s.season_number).then(function (l) { return l[0] ? pick(s.season_number, l[0]) : null; }) : null;
+        });
+      }).then(function (next) {
+        var all = readJSON(NEXT_KEY) || {}, keep = {};
+        histList().forEach(function (h) { if (h.kind === 'tv' && all[h.tmdb]) keep[h.tmdb] = all[h.tmdb]; });
+        keep[tmdb] = { t: Date.now(), from: at.season + '-' + at.episode, to: next };
+        writeJSON(NEXT_KEY, keep);
+        return next;
+      });
+    }
+    // What nextEpisode() found before; undefined when it still has to be looked up.
+    function knownNext(tmdb, at) {
+      var c = (readJSON(NEXT_KEY) || {})[tmdb];
+      return c && c.from === at.season + '-' + at.episode ? c : undefined;
+    }
+    // Finished episodes whose next one is unknown, or that had none the last time we looked.
+    function pendingNext() {
+      return histList().filter(function (h) {
+        var at = h.kind === 'tv' && resumePoint(h.tmdb), c = at && at.done && knownNext(h.tmdb, at);
+        return at && at.done && (!c || (!c.to && Date.now() - c.t > CACHE_TTL));
+      }).slice(0, 20);
+    }
+    function loadNext() {
+      return Promise.all(pendingNext().map(function (h) {
+        return nextEpisode(h.tmdb, resumePoint(h.tmdb)).catch(function () {});
+      }));
+    }
+
     function continueItems() {
       var hist = readJSON('vivarium_history') || [], out = [];
       hist.slice().sort(function (a, b) { return (b.at || 0) - (a.at || 0); }).forEach(function (h) {
@@ -899,8 +951,13 @@ return __f;};
           if (p.time / p.duration > 0.95) return; // already finished
           it.progress = Math.max(0.03, p.time / p.duration);
         }
-        var last = it.kind === 'tv' ? lastEpisode(it.tmdb) : null;
-        if (last) { it.season = last.season; it.episode = last.episode; }
+        var at = it.kind === 'tv' ? resumePoint(it.tmdb) : null, known = at && at.done ? knownNext(it.tmdb, at) : null;
+        if (known && !known.to) return; // up to date: it comes back when the next episode is out
+        if (at) {
+          it.season = (known ? known.to : at).season; it.episode = (known ? known.to : at).episode;
+          if (known) it.next = true;
+          else if (!at.done && at.ratio) it.progress = Math.max(0.03, at.ratio);
+        }
         out.push(it);
       });
       return out.slice(0, 20);
@@ -1002,7 +1059,7 @@ return __f;};
     }
     // Per series: when you last watched it and the furthest episode you opened.
     function seriesWatch() {
-      var w = readJSON('vivarium_watched') || {}, out = {};
+      var w = readJSON('vivarium_watched') || {}, p = readJSON('vivarium_progress') || {}, out = {};
       Object.keys(w).forEach(function (k) {
         var m = /^tv-(\d+)$/.exec(k);
         if (!m) return;
@@ -1014,12 +1071,20 @@ return __f;};
         }
         out[m[1]] = o;
       });
+      Object.keys(p).forEach(function (k) {
+        var m = /^tv-(\d+)$/.exec(k), x = p[k];
+        if (!m || !x || !x.season) return;
+        var o = out[m[1]] || (out[m[1]] = { at: 0, s: 0, e: 0 });
+        if (x.at > o.at) o.at = x.at;
+        if (x.season > o.s || (x.season === o.s && x.episode > o.e)) { o.s = x.season; o.e = x.episode; }
+      });
       return out;
     }
+    // Changes when you open another title or episode, not at every second watched.
     function persSig() {
-      var sw = seriesWatch(), last = 0;
-      for (var id in sw) if (sw[id].at > last) last = sw[id].at;
-      return histList().slice(0, 8).map(function (h) { return h.kind + h.tmdb; }).join(',') + '|' + last;
+      var sw = seriesWatch();
+      return histList().slice(0, 8).map(function (h) { return h.kind + h.tmdb; }).join(',') + '|' +
+        Object.keys(sw).map(function (id) { return id + ':' + sw[id].s + '-' + sw[id].e; }).join(',');
     }
     var pers = readJSON(PERS_KEY);
     function persFresh() { return !!(pers && pers.sig === persSig() && Date.now() - pers.t < CACHE_TTL); }
@@ -1286,8 +1351,8 @@ return __f;};
       render(rowsOf(name), keep, false);
       if (focusTabs) focusTop(topIdx);
       // Início first works out its personal rows (in the background), then fetches what is missing.
-      var stale = name === 'home' && !persFresh();
-      (stale ? computePersonal().catch(function () {}) : Promise.resolve()).then(function () {
+      var fresh = persFresh(), stale = name === 'home' && (!fresh || pendingNext().length > 0);
+      (stale ? Promise.all([fresh ? null : computePersonal().catch(function () {}), loadNext()]) : Promise.resolve()).then(function () {
         if (seq !== tabSeq) return;
         var miss = missingRows(name);
         if (!miss.length && !stale) return;
@@ -1387,7 +1452,7 @@ return __f;};
     function metaLine(it) {
       if (it.kind === 'person') return 'Pessoa' + (it.role ? '  ·  ' + it.role : '');
       var bits = [];
-      if (it.kind === 'tv' && it.season) bits.push('Parou em T' + it.season + ':E' + it.episode);
+      if (it.kind === 'tv' && it.season) bits.push((it.next ? 'Próximo: T' : 'Parou em T') + it.season + ':E' + it.episode);
       bits.push(it.kind === 'tv' ? 'Série' : 'Filme');
       if (it.year) bits.push(it.year);
       if (it.rating) bits.push('★ ' + it.rating);
@@ -1475,7 +1540,11 @@ return __f;};
     function openPanel(it, fromHistory, pos) {
       busy('Carregando…');
       var seq = ++pageSeq;
+      var at = it.kind === 'tv' ? resumePoint(it.tmdb) : null, prog = at;
       tmc('/' + it.kind + '/' + it.tmdb, 'append_to_response=credits,recommendations').then(function (d) {
+        if (!at || !at.done) return d;
+        return nextEpisode(it.tmdb, at, d).then(function (next) { prog = next; return d; }, function () { return d; });
+      }).then(function (d) {
         if (seq !== pageSeq) return;
         var full = fromTmdb(d, it.kind) || it;
         var seasons = it.kind === 'tv' ? (d.seasons || []).filter(function (s) { return s.season_number > 0 && s.episode_count > 0; })
@@ -1500,8 +1569,9 @@ return __f;};
           var p = progressOf('movie', it.tmdb);
           label = p && p.time > 60 && p.time / p.duration < 0.95 ? '▶  Continuar de ' + clock(p.time) : '▶  Assistir';
         } else {
-          P.prog = lastEpisode(it.tmdb);
-          if (P.prog) seasons.forEach(function (x, i) { if (x.n === P.prog.season) P.si = i; });
+          P.prog = prog;
+          P.here = prog || at; // where the episode list opens
+          if (P.here) seasons.forEach(function (x, i) { if (x.n === P.here.season) P.si = i; });
           var first = seasons[0];
           label = P.prog ? '▶  Continuar T' + P.prog.season + ':E' + P.prog.episode : first ? '▶  Assistir T' + first.n + ':E1' : '▶  Assistir';
         }
@@ -1636,8 +1706,8 @@ return __f;};
           epList.appendChild(row);
           return row;
         });
-        if (keepEi == null && P.prog && P.prog.season === S.n) {
-          S.eps.forEach(function (e, i) { if (e.n === P.prog.episode) P.ei = i; });
+        if (keepEi == null && P.here && P.here.season === S.n) {
+          S.eps.forEach(function (e, i) { if (e.n === P.here.episode) P.ei = i; });
         }
         P.ei = Math.max(0, Math.min(P.ei, P.eps.length - 1));
         paintPanel();
@@ -2169,4 +2239,113 @@ return __f;};
     if (st.lite === 'panel' && st.it) openPanel(st.it, true, saved.panel || st.pos);
     if (st.lite === 'person' && st.p) openPerson(st.p, true, saved.panel || st.pos);
   }
+})();
+
+// Brazilian Portuguese subtitles in the site's player.
+//  1. A device that never chose a subtitle starts on "Portuguese (BR)". A choice made in the player always wins.
+//  2. The player treats pt and pt-br as one language and takes the first in the list (/api/os), often the one
+//     from Portugal. We put pt-br first; both stay in the menu.
+//  3. When that list has no pt-br, we add options from OpenSubtitles (Stremio's public
+//     addon) to it, so they show in the player's menu with its style and timing controls.
+//     With pt-br in the list, nothing leaves the device.
+(function () {
+  'use strict';
+  if (location.hostname !== 'vivarium.st' || window.__vivSubs) return;
+  var KEY = '1166badd8fe4648ccee775ca7d20df89'.split('').reverse().join('');
+  var ADDON = 'https://opensubtitles-v3.strem.io/subtitles/', FILE = /^https:\/\/[a-z0-9.-]+\.strem\.io\//;
+  var MAX = 4, WAIT = 3500;
+
+  try {
+    if (localStorage.getItem('viv_subpref') === null)
+      localStorage.setItem('viv_subpref', JSON.stringify({ on: 1, lang: 'pt-br', name: 'Portuguese (BR)' }));
+  } catch (e) {}
+
+  // The player reads WebVTT; OpenSubtitles sends SubRip.
+  function toVtt(srt) {
+    var text = String(srt).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    if (/^WEBVTT/.test(text)) return text;
+    return 'WEBVTT\n\n' + text
+      .replace(/^(\d{1,2}:\d{2}:\d{2})[,.](\d{3})[ \t]*-->[ \t]*(\d{1,2}:\d{2}:\d{2})[,.](\d{3}).*$/gm, '$1.$2 --> $3.$4')
+      .replace(/^(\d):(.* --> )/gm, '0$1:$2').replace(/ --> (\d):/g, ' --> 0$1:')
+      .replace(/\{\\[^}]*\}/g, '').replace(/<\/?font[^>]*>/gi, '').trim() + '\n';
+  }
+  window.__vivSubs = { toVtt: toVtt };
+
+  // The site sizes the text with container units (clamp(13px, 3.2cqw, 40px) times the size chosen in the menu).
+  // Engines before Chrome 105 drop that and fall back to 16 px, tiny on a TV: give them the same size in px.
+  // The box is 92% of the player, which fills the page on a TV, so 3.2cqw is 2.944% of the page.
+  if (!document.getElementById('lt') && !(window.CSS && CSS.supports && CSS.supports('font-size', '1cqw'))) {
+    var rule = document.createElement('style');
+    (function fit() {
+      var scale = 1;
+      try { scale = JSON.parse(localStorage.getItem('viv_substyle')).size / 100 || 1; } catch (e) {}
+      var css = '[class*="VideoPlayer-module"][class*="__player"]>div:not([class])>span[style*="pre-wrap"]{font-size:' +
+        (Math.max(13, Math.min(window.innerWidth * 0.02944, 40)) * scale).toFixed(1) + 'px}';
+      if (rule.textContent !== css) rule.textContent = css;
+      if (!rule.isConnected && document.head) document.head.appendChild(rule);
+      setTimeout(fit, 2000);
+    })();
+  }
+  if (!window.fetch || !window.Response || !window.URL) return;
+  var send = window.fetch;
+
+  function json(url) {
+    return send.call(window, url).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  }
+  var found = {};
+  function search(q) {
+    var tv = q.get('type') === 'tv', id = q.get('id'), s = q.get('season'), e = q.get('episode');
+    if (!/^\d+$/.test(id || '') || (tv && !(/^\d+$/.test(s || '') && /^\d+$/.test(e || '')))) return Promise.resolve([]);
+    var k = [id, s, e].join(':');
+    return found[k] || (found[k] = json('https://api.themoviedb.org/3/' + (tv ? 'tv/' : 'movie/') + id +
+      '?append_to_response=external_ids&api_key=' + KEY).then(function (d) {
+      var imdb = d.imdb_id || (d.external_ids || {}).imdb_id;
+      // Spoken in Portuguese already: no subtitle to miss.
+      if (!/^tt\d+$/.test(imdb || '') || d.original_language === 'pt') return [];
+      return json(ADDON + (tv ? 'series/' + imdb + ':' + s + ':' + e : 'movie/' + imdb) + '.json');
+    }).then(function (j) {
+      return (j.subtitles || []).filter(function (x) {
+        return x.lang === 'pob' && FILE.test(x.url) && !/forced|for[cç]ad/i.test(x.subtitleFileName || '');
+      }).slice(0, MAX).map(function (x, i) {
+        var from = /blu-?ray/i.test(x.releaseFormat || '') ? ' · Blu-ray' : /web/i.test(x.releaseFormat || '') ? ' · WEB' : '';
+        return { url: '/api/os?guri=' + encodeURIComponent(x.url) + '&v=2', lang: 'pt-br',
+          label: 'Portuguese (BR)' + (i ? ' ' + (i + 1) : ''), note: 'OpenSubtitles' + from };
+      });
+    }).catch(function (err) { delete found[k]; throw err; }));
+  }
+
+  function isBr(x) { return !!x && x.lang === 'pt-br'; }
+  function complete(res, q) {
+    if (!res.ok) return res;
+    return res.clone().json().then(function (data) {
+      var list = data && data.subtitles;
+      if (!Array.isArray(list)) return res;
+      var br = list.filter(isBr), pt = list.findIndex(function (x) { return !!x && x.lang === 'pt'; });
+      function withBr(options) {
+        var rest = list.filter(function (x) { return !isBr(x); });
+        data.subtitles = pt < 0 ? rest.concat(options) : rest.slice(0, pt).concat(options, rest.slice(pt));
+        return new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (br.length) return pt < 0 || list.findIndex(isBr) < pt ? res : withBr(br);
+      return Promise.race([search(q), new Promise(function (r) { setTimeout(r, WAIT, []); })]).then(function (more) {
+        return more.length ? withBr(more) : res;
+      });
+    }).catch(function () { return res; });
+  }
+
+  window.fetch = function (input) {
+    var args = arguments, url = null;
+    try { url = new URL(input && input.url || input, location.href); } catch (e) {}
+    if (!url || url.origin !== location.origin || url.pathname !== '/api/os') return send.apply(this, args);
+    var file = url.searchParams.get('guri');
+    if (file) {
+      if (!FILE.test(file)) return Promise.reject(new TypeError('Failed to fetch'));
+      return send.call(window, file).then(function (r) {
+        if (!r.ok) return r;
+        return r.text().then(function (t) { return new Response(toVtt(t), { status: 200, headers: { 'Content-Type': 'text/vtt; charset=utf-8' } }); });
+      });
+    }
+    if (!url.searchParams.get('type')) return send.apply(this, args);
+    return send.apply(this, args).then(function (res) { return complete(res, url.searchParams); });
+  };
 })();
